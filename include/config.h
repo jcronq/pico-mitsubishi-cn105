@@ -18,14 +18,7 @@
 // (CN105 pin 4 -> GP4, pin 5 -> GP5); the roles below are what the unit needs.
 #define CN105_TX_PIN     5        // GP5 -> shifter -> CN105 pin 5 = unit's RX input
 #define CN105_RX_PIN     4        // GP4 <- shifter <- CN105 pin 4 = unit's TX output
-#define CN105_BAUD       2400     // Unused: HeatPump::connect() opens the port itself at 2400 8E1 (EVEN parity)
+#define CN105_BAUD       2400     // 8E1. Fixed on purpose, no automatic 9600 fallback: see cn105_link.h
 
-// How often to poll the heatpump for state (ms). NOTE: hp.sync() is NOT
-// non-blocking -- when the CN105 link is down it calls connect(), which costs
-// about 6 s (two delay(2000) calls plus two ~1 s waits) and starves
-// server.handleClient(). loop() therefore only syncs while isConnected() and
-// rate-limits reconnect attempts; see CN105_RETRY_MS in main.cpp.
+// Minimum time between two steps of the CN105 poll loop (ms).
 #define SYNC_INTERVAL_MS 1000
-
-// WiFi reconnect backoff (ms) if the link drops.
-#define WIFI_RETRY_MS    10000

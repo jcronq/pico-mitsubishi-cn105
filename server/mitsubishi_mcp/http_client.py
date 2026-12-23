@@ -21,12 +21,12 @@ class HttpConfig:
 class HeatPumpState:
     power: str = "UNKNOWN"           # "ON" | "OFF"
     mode: str = "UNKNOWN"            # "HEAT" | "COOL" | "FAN" | "DRY" | "AUTO"
-    temperature: float = 0.0         # setpoint, celsius
+    temperature: float | None = None  # setpoint, celsius; None = not known
     fan: str = "UNKNOWN"             # "AUTO" | "QUIET" | "1".."4"
     vane: str = "UNKNOWN"            # "AUTO" | "1".."5" | "SWING"
     widevane: str = "UNKNOWN"
-    room_temp: float = 0.0           # sensed room temperature
-    operating: bool = False
+    room_temp: float | None = None   # sensed room temperature; None = not known
+    operating: bool | None = None
     connected: bool = False          # heatpump serial connect state
     raw: dict[str, Any] = field(default_factory=dict)
 
@@ -51,15 +51,24 @@ class HeatPumpHttp:
             log.warning("status fetch failed: %s", e)
             return HeatPumpState()
 
+        # The bridge sends null for readings that are not current.
+        def text(key: str) -> str:
+            return str(data.get(key) or "UNKNOWN")
+
+        def number(key: str) -> float | None:
+            value = data.get(key)
+            return None if value is None else float(value)
+
+        operating = data.get("operating")
         return HeatPumpState(
-            power=str(data.get("power", "UNKNOWN")),
-            mode=str(data.get("mode", "UNKNOWN")),
-            temperature=float(data.get("temperature", 0) or 0),
-            fan=str(data.get("fan", "UNKNOWN")),
-            vane=str(data.get("vane", "UNKNOWN")),
-            widevane=str(data.get("widevane", "UNKNOWN")),
-            room_temp=float(data.get("room_temp", 0) or 0),
-            operating=bool(data.get("operating", False)),
+            power=text("power"),
+            mode=text("mode"),
+            temperature=number("temperature"),
+            fan=text("fan"),
+            vane=text("vane"),
+            widevane=text("widevane"),
+            room_temp=number("room_temp"),
+            operating=None if operating is None else bool(operating),
             connected=bool(data.get("connected", False)),
             raw=data,
         )
