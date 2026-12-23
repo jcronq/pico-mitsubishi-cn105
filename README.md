@@ -74,8 +74,9 @@ same node with no isolation. Unplug the JST before plugging in USB, and unplug U
 reconnecting the JST. The board runs entirely on CN105 power — USB is only needed for
 flashing.
 
-Bus framing is 2400 baud, 8 data bits, EVEN parity, 1 stop bit (some indoor units use
-9600; SwiCago's library retries at the other rate automatically).
+Bus framing is 2400 baud, 8 data bits, EVEN parity, 1 stop bit. For an indoor unit that uses
+9600, change `CN105_BAUD` in `config.h`; the library's automatic switch is disabled on
+purpose (see [Recovery](#recovery)).
 
 ## Build
 
@@ -84,7 +85,7 @@ PlatformIO is used; install the extension in VS Code or the CLI (`pip install pl
 1. Clone this repo.
 2. `cp include/secrets.h.example include/secrets.h` and fill in your WiFi SSID + password.
 3. (Optional) Edit `include/config.h` — device id, friendly name, serial pin assignments, model string, mDNS hostname.
-4. `pio run` to build.
+4. `pio run -e pico_w` to build.
 5. Unplug the JST, then hold BOOTSEL, plug into USB, and release. The `RPI-RP2`
    volume appears.
 6. Copy the firmware onto it:
@@ -116,44 +117,52 @@ than paying 5 s per poll. `.local` remains convenient for ad-hoc `curl`.
 
 | Method | Path       | Description                                                     |
 |--------|------------|-----------------------------------------------------------------|
-| GET    | `/status`  | Current state as JSON: `{power, mode, temperature, fan, vane, widevane, room_temp, operating, connected, diag}` |
+| GET    | `/status`  | Current state as JSON: `{power, mode, temperature, fan, vane, widevane, room_temp, operating, connected, reading_age_s, last_known, diag}` |
 | POST   | `/command` | Apply a subset of state fields. Echoes the new state back.      |
 | GET    | `/info`    | Device identity: `{device_id, friendly, manufacturer, model, mdns, ip, connected}` plus the `diag` fields at top level |
 | GET    | `/events`  | Ring buffer of the last 32 commands, unit-side settings changes, link transitions and the boot record |
-| POST   | `/reset`   | Reboot the Pico via the hardware watchdog. The response acks before the reboot fires, so a successful call returns `{"status":"rebooting"}` and the device is unreachable for ~2 s. The new boot's `/info` reports `reset_reason: "watchdog"`. Useful when the CN105 link's handshake has gone stale and you can't physically press the button. |
+| POST   | `/reset`   | Reboot the Pico. Needs the OTA password (HTTP digest, user `admin`): `curl --digest -u admin:PASSWORD -X POST http://10.20.30.100/reset`. The heat pump is not touched. Afterwards `reset_reason` is `requested`. |
 
 The firmware deliberately exposes nothing else. A `/diag` endpoint and a `/rpc` probe
 interface were used to diagnose the CN105 link (see [Troubleshooting](#troubleshooting))
 and then removed, because they drove the serial port and toggled GPIO with no
 authentication — fine on a trusted LAN, not something to leave running.
 
-### OTA firmware updates
+### Readings are current or `null`
 
-After the first physical flash, subsequent builds upload over WiFi via
-Arduino OTA. `platformio.ini` includes an `ota` environment that targets
-the Pico by its mDNS name on port 2040; the password is pulled from the
-`OTA_PASSWORD` environment variable so it stays out of the repo and must
-match the same `#define OTA_PASSWORD` in `secrets.h`.
+`connected` is true only while the heat pump is really answering and its settings are less
+than a minute old. A reading that is not current is `null`, never an old value.
+`reading_age_s` is the time since the last valid reading (`null` = none since boot). What
+the unit said last is in `last_known`, with its own `age_s`:
 
-Export the password once per shell, then upload over the air:
+    {"power":null,"mode":null,"temperature":null,"fan":null,"vane":null,"widevane":null,
+     "room_temp":null,"operating":null,"connected":false,"reading_age_s":412,
+     "last_known":{"power":"ON","mode":"HEAT","temperature":10,"room_temp":13.5,"age_s":415},
+     "diag":{...}}
 
-    export OTA_PASSWORD='your-ota-password'
+### Firmware updates over WiFi
+
     pio run -e ota -t upload
 
-Override the target per-run to skip the ~5 s macOS mDNS wait (or to pick
-a different device):
+This goes to 10.20.30.100 (`upload_port` in `platformio.ini`, or `--upload-port`) with the
+password from `include/secrets.h`. The device connects *back* to the computer, so a firewall
+there must let it in. To change the password, set `OTA_PASSWORD` in the environment to the
+old one for the upload that installs the new one.
 
-    pio run -e ota -t upload --upload-port 10.20.30.100
+What protects the device from a bad update:
 
-An over-the-air upload takes about 30 s on LAN. The firmware feeds the
-watchdog on OTA start, progress, and end, so slow links don't trip
-`WDT_TIMEOUT_MS` mid-upload. The OTA handshake is UDP MD5-challenge and
-was designed for LAN only; keep the device on a trusted segment.
+1. The upload goes to the filesystem, not over the running firmware. Half an upload or a
+   wrong checksum is thrown away, and the board restarts with the old firmware.
+2. The copy happens on the next boot, by a small stage in front of the firmware. If the power
+   fails halfway, it continues on the next start.
+3. The new firmware is on trial until it has WiFi, 2 minutes of uptime and 3 answered HTTP
+   requests (CozyHem asks every 30 s). Then it is saved as `/good.bin`. If it does not get
+   there in 3 boots (crash, hang, or 10 minutes each), the last good one is put back.
+   `diag.firmware` shows `confirmed`, `trial_boot`, `fallback` and `rolled_back_from`.
 
-If an OTA attempt fails halfway and leaves the device unreachable, a
-physical USB-plus-BOOTSEL flash recovers it — the partition the current
-firmware runs from is left untouched until the upload verifies
-end-to-end.
+What it cannot protect from: a build that dies before `setup()` calls `BootGuard::begin()`,
+or one that gets confirmed but has broken OTA. So keep that call first in `setup()`, and
+do not change `board_build.filesystem_size` over the air (the filesystem would move).
 
 ### Example
 
@@ -195,9 +204,7 @@ exactly one of connect / read / send-request, so a single call cannot complete a
 request-response round trip, and `update()` refreshes the cached settings only when
 `autoUpdate` is enabled, which it is not.
 
-The pump is bounded by `CMD_CONFIRM_MS` (5 s). That is not a hard bound on latency: the
-check runs once per iteration and `hp.sync()` can itself enter a ~6 s `hp.connect()` if the
-link has gone stale, so the worst case is nearer 10 s. On timeout the echo lags by one sync
+The pump is bounded by `CMD_CONFIRM_MS` (5 s). On timeout the echo lags by one sync
 and `GET /status` catches up within about a second. A client that must be certain should
 re-read `/status` rather than trust the echo.
 
@@ -208,7 +215,7 @@ power to `"OFF"` — turning the unit off — and return 200 as though it had wo
 field names, wrong JSON types, out-of-range temperatures and out-of-domain strings all now
 return 400. A command sent while the CN105 link is down returns 503 instead of silently
 queuing into `wantedSettings`, and so does a command sent after the link comes up but
-before the unit's first settings packet has arrived (`Retry-After: 5`; see below).
+before the unit's first settings packet has arrived (`Retry-After: 5`).
 
 Commands are applied on top of the unit's **current** settings. The handler copies the
 last settings the unit reported into `wantedSettings` before applying the request, and the
@@ -230,50 +237,75 @@ Field domains (all strings except `temperature` which is a float):
 
 ### Diagnostics (`diag`)
 
-`/status` carries a nested `diag` object (nested so it can never collide with the state
-fields clients diff on); `/info` carries the same fields at top level.
+`/status` has them nested under `diag`, `/info` at top level.
 
 | field | meaning |
 |-------|---------|
-| `uptime_s` | seconds since boot (64-bit, survives the 49-day `millis()` wrap) |
-| `reset_reason` | why the chip last reset: `power_on`, `run_pin`, `soft`, `watchdog`, `debug`, `glitch`, `brownout`, `unknown` (arduino-pico's best-effort `getResetReason()`) |
-| `boot_count` | boots since the last power-on, kept in watchdog scratch registers (a power cycle resets it to 1) |
-| `wifi_rssi` | dBm, 0 when WiFi is down |
-| `cn105_connect_attempts` | every `hp.connect()`, including the ones `hp.sync()` makes on its own when the link goes stale |
-| `cn105_link_ups`, `cn105_reconnects` | down-to-up transitions of the CN105 link; reconnects = link ups after the first |
-| `settings_received` | whether the first SETTINGS packet has arrived; `/command` returns 503 until it has |
-| `free_heap` | bytes |
-| `last_command` | `{ts_uptime, source_ip, status, body}` of the most recent `POST /command`, accepted or rejected, or `null` |
+| `fw_version` | git commit of the build, `-dirty` if there were local changes |
+| `uptime_s`, `boot_count` | since boot; boots since power-on |
+| `reset_reason` | `power_on`, `requested` (POST /reset), `link_recovery`, `wifi_recovery`, `no_requests` (6 h of silence), `ota`, `ota_failed`, `rollback`, `trial_timeout`, `safe_mode_exit`, `watchdog` (a hang or crash), `soft` |
+| `crashes`, `safe_mode` | crashes in a row; safe mode after 3 |
+| `link.state`, `link.since_s` | `up`, `down`, `never_up` (since boot), `off` (safe mode), and for how long |
+| `link.connect_attempts`, `link_ups`, `reconnects` | since boot |
+| `link.recovery_reboots`, `reboot_after_s` | reboots in a row for a dead link; how long it must be down for the next one |
+| `link.frames_ok`, `frames_bad`, `bytes_received` | bytes but no good frames = noise or wrong framing; no bytes = plug, wiring or a silent unit |
+| `wifi.rssi`, `since_s`, `rejoins`, `recovery_reboots` | |
+| `firmware.*` | see above |
+| `last_command` | `{ts_uptime, source_ip, status, body}` of the most recent `POST /command`, or `null` |
 
 ### Events (`GET /events`)
 
-An in-RAM ring of the last 32 events, oldest first, with `total` counting every event
-since boot (if `total` exceeds the array length, older ones were overwritten). The ring is
-lost on reboot; the `boot` entry and `reset_reason` tell you that happened.
+The last 32 events, oldest first; `total` counts all since boot. Lost on reboot.
 
 | kind | detail |
 |------|--------|
-| `boot` | `{reset_reason, boot_count}` |
-| `command` | every `POST /command` with `source_ip`, HTTP `status`, and `detail.body` (plus `detail.error` when rejected) |
-| `settings_change` | settings reported by the unit that differ from the previous report, as `{field: [old, new]}`. The first report after boot is `{initial: true, ...}`. `during_command` is true when it arrived while `/command` was being handled; otherwise `ms_since_command` is the time since the last `/command`. A change with no command shortly before it came from the handheld remote or the unit itself. |
-| `link_up` / `link_down` | CN105 link transitions, with the running connect-attempt count |
+| `boot` | `{reset_reason, boot_count, fw_version, safe_mode}` |
+| `command` | every `POST /command` with `source_ip`, HTTP `status` and `detail.body` (plus `detail.error` when rejected) |
+| `settings_change` | settings the unit reports differently from before, as `{field: [old, new]}`. First report after boot: `{initial: true, ...}`. `during_command` / `ms_since_command` tell whether a command can have caused it; otherwise it was the handheld remote or the unit itself. |
+| `link_up` / `link_down` | heat pump link |
+| `wifi`, `ota`, `reset` | WiFi up/down, update progress, accepted `/reset` |
 
-Example:
+## Recovery
 
-    curl http://barn-minisplit.local/events
+The firmware never changes the heat pump on its own: not at boot, on a reconnect or on a
+reset. The only code that writes is `POST /command`. While the Pico is down, the heat pump
+keeps running on its own settings.
 
-### Watchdog
+| what fails | what happens |
+|------------|--------------|
+| no valid reply from the heat pump for 9 s | link counts as down; the serial port is closed, reopened and greeted again at once, then every 30 s (every 60 s after 10 min) |
+| still down after 10 min | the Pico reboots. The next reboots need 30 min, 2 h, 6 h, then a day each of silence. The count is forgotten after 10 min of good link. HTTP and OTA work in between. |
+| WiFi gone for 10 s | rejoin every 20 s (every 60 s after 10 min) |
+| WiFi gone for 10 min | reboot; then after 30 min, 1 h, and every 2 h |
+| WiFi "up" but dead | no HTTP request for 5 min and the router misses 3 pings: treated as gone |
+| no HTTP request for 6 h | reboot |
+| main loop stuck | reset after 25-33 s; a crashed CPU after 8 s |
+| 3 crashes in a row, each within 30 min | safe mode for an hour: WiFi, HTTP and OTA only |
 
-The RP2040 hardware watchdog is armed at 8 s (the chip's maximum is ~8.38 s). It is fed at
-the top of `loop()`, on every pass of the WiFi connect wait, at the start of every CN105
-connect attempt (through HeatPump's `onConnect` callback, so connects made from inside
-`hp.sync()` are covered too), and throughout `POST /command`. The longest unfed stretch is
-about 5 s, the WebServer's own body-read and send timeouts. WiFi uses `beginNoBlock()`
-because `WiFi.begin()` blocks for up to 30 s internally. If the main loop wedges, the board
-reboots and `diag.reset_reason` reads `watchdog`.
+### Why the link used to die
 
-Note the watchdog is paused while a debugger halts the core, and that a `picotool`
-"reboot to application" after a flash is not a watchdog reset.
+Twice (15 Nov and 16 Dec 2026) the link was gone after a short WiFi outage and stayed gone
+for days, until a reboot. While the main loop was blocked for more than 10 s, the library
+considered its data stale and reconnected by itself, inside `hp.sync()`. That path opened
+the port a second time without closing it, and on one missed answer switched the library to
+9600 baud. Our own retries never switched it back, so the Pico went on greeting a 2400 baud
+unit at 9600. `node test/emu/old_firmware.mjs` shows it. If the unit does answer that first
+greeting, the leftover receiver's interrupt freezes the board instead.
+
+`Cn105Port` in `include/cn105_link.h` now closes before it opens, ignores the library's baud
+rate and passes only complete frames with a correct checksum. (The library copies up to 255
+bytes into a 22-byte buffer if noise looks like a header.)
+
+## Tests
+
+    pio run                                  # fetches the libraries
+    test/host/run.sh                         # recovery logic and main.cpp, simulated heat pump
+    test/emu/setup.sh                        # once: RP2040 emulator (needs node)
+    pio run -e emu_good -e emu_good2 -e emu_nowifi -e emu_crash -e emu_hang -e emu_old
+    node test/emu/run.mjs                    # updates, rollback, power cuts, hangs; ~20 min
+
+The emulator runs the real serial, filesystem, update and watchdog code. WiFi, the web server
+and the upload over the network are not covered by any test, only by the real device.
 
 ## CozyHem integration
 
@@ -290,12 +322,9 @@ connected, **serial debugging cannot observe a live CN105 link at all**. Anythin
 link itself has to be diagnosed over WiFi (see [Diagnostic tooling](#diagnostic-tooling)).
 Expected boot sequence:
 
-    pico-mitsubishi-cn105 boot (HTTP mode)
+    pico-mitsubishi-cn105 <commit>
     reset reason: power_on, boot 1 since power-on
-    WiFi connecting....
     WiFi up: 10.20.30.100
-    mDNS: barn-minisplit.local -> 10.20.30.100
-    HTTP server up on port 80
 
 ## MCP server
 
@@ -305,7 +334,7 @@ A Python MCP server that wraps the HTTP interface lives at [`server/`](server/).
 
 ### `/status` returns `"connected": false`
 
-`connected` is `hp.isConnected()` — the **CN105 serial link**, not WiFi. If the device
+`connected` is the **CN105 serial link**, not WiFi. Look at `diag.link` first. If the device
 answers HTTP at all, WiFi is fine; these are two independent connections, and only the
 serial one is in question.
 
@@ -317,8 +346,8 @@ exactly `connected: false` forever with no other sign of trouble. The link needs
 TX on GP5 requires `SerialPIO`; a hardware `Serial2` will `panic()` at boot instead.
 
 **2. Framing.** CN105 is 2400 baud 8**E**1. With EVEN parity the unit replies; with 8N1 it
-returns nothing at all, in either pin orientation. Some indoor units run at 9600, and
-`HeatPump::connect()` flips between 2400 and 9600 on retry by itself.
+returns nothing at all, in either pin orientation. Some indoor units run at 9600: set
+`CN105_BAUD`.
 
 **3. Electrical.** If neither orientation nor either baud produces a single byte, the
 problem is physical: confirm the level shifter's HV side is actually powered from CN105
@@ -425,6 +454,8 @@ Two notes on why the exact pins matter rather than ranges:
 Verified 2026-10-23: with the pins in place, the platform re-resolved to the same
 commit `5d4561a` and the same core 6.1.0, libraries unchanged at 1.0.0 / 7.4.3,
 and the build succeeded (flash 387172 bytes, RAM 72960 bytes).
+
+First flash with this version: [docs/FLASHING.md](docs/FLASHING.md).
 
 Rebuilt 2026-10-25 from a clean PlatformIO install (Core 6.2.0) with the watchdog,
 command-guard and event-ring changes: same pins, build succeeded with no warnings in

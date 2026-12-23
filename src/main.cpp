@@ -1,18 +1,22 @@
 // Pico W firmware for Mitsubishi mini-split control via CN105.
 //
 // Architecture:
-//   SwiCago/HeatPump drives the CN105 serial protocol. The port is SerialPIO
-//   (PIO software serial), NOT the hardware UART: the working orientation is
-//   TX=GP5 / RX=GP4, and RP2040 UART1 permits TX only on {4,8,20,24}, so GP5
-//   can never be a hardware TX pin.
-//   The Pico serves a small HTTP server:
-//     GET  /status  -> JSON state (power, mode, setpoint, fan, vane, room temp, operating)
-//     POST /command -> JSON subset of state fields to apply
-//     GET  /info    -> identity plus diagnostics (uptime, reset reason, RSSI, ...)
-//     GET  /events  -> in-RAM ring buffer of recent commands, unit-side settings
-//                      changes and CN105 link transitions (lost on reboot)
-//   The RP2040 hardware watchdog reboots the board if loop() wedges.
-//   mDNS advertises "barn-minisplit.local" so clients don't need a static IP.
+//   SwiCago/HeatPump drives the CN105 serial protocol over SerialPIO (PIO
+//   software serial), NOT the hardware UART: the working orientation is TX=GP5 /
+//   RX=GP4, and RP2040 UART1 permits TX only on {4,8,20,24}.
+//
+//     cn105_link.h  the link and its recovery (read the comment on top)
+//     supervisor.h  when to retry, when to reboot, with back-off
+//     boot_state.h  reset reason, reboot counters, watchdog
+//     boot_guard.*  goes back to the last good firmware after a bad update
+//     main.cpp      WiFi, HTTP, OTA
+//
+//   HTTP: GET /status, GET /info, GET /events, POST /command, POST /reset (password)
+//   OTA:  port 2040, same password
+//
+//   The firmware never changes the heat pump by itself, not at boot, not on a
+//   reconnect, not on a reset: the only write is hp.update() in handleCommand().
+//   The heat pump keeps running on its own settings while the Pico is down.
 //
 // Wiring (Pico W -> CN105 via BSS138 or similar bidirectional level shifter):
 //   CN105 pin 1 (+12V)          : leave disconnected
@@ -40,92 +44,61 @@
 #include <HeatPump.h>
 #include <ArduinoJson.h>
 #include <ArduinoOTA.h>
-#include <hardware/watchdog.h>
+#include <cyw43.h>
 
 #include "secrets.h"
 #include "config.h"
+#include "boot_state.h"
+#include "boot_guard.h"
+#include "cn105_link.h"
 
-// CN105 link runs on PIO software serial, not the hardware UART: the correct
-// roles are TX=GP5 / RX=GP4, and RP2040 UART1 only permits TX on {4,8,20,24},
-// so GP5 cannot be a hardware TX pin. PIO has no such pin restriction.
-SerialPIO cn105(CN105_TX_PIN, CN105_RX_PIN, 64);
-HeatPump hp;
+#ifndef FW_VERSION
+#define FW_VERSION "unknown"
+#endif
+
+// A forgotten placeholder must fail the build, not the device in the attic.
+constexpr bool sameText(const char *a, const char *b) {
+  return *a == *b && (*a == 0 || sameText(a + 1, b + 1));
+}
+#ifndef OTA_PASSWORD
+#error "Add #define OTA_PASSWORD \"...\" to include/secrets.h (see secrets.h.example)"
+#endif
+static_assert(sizeof(OTA_PASSWORD) > 12, "OTA_PASSWORD needs at least 12 characters");
+static_assert(!sameText(OTA_PASSWORD, "your-ota-password"), "set your own OTA_PASSWORD in secrets.h");
+static_assert(!sameText(WIFI_SSID, "your-ssid"), "set WIFI_SSID in secrets.h");
+static_assert(!sameText(WIFI_PASSWORD, "your-password"), "set WIFI_PASSWORD in secrets.h");
+
+static uint64_t uptimeMs();
+static BootState boot;
+
+// CN105 link runs on PIO software serial, not the hardware UART; see config.h.
+static SerialPIO cn105(CN105_TX_PIN, CN105_RX_PIN, 64);
+static Cn105Link cnLink(cn105, boot.linkReboots, uptimeMs);
+static HeatPump &hp = cnLink.hp;
 WebServer server(HTTP_PORT);
 
-unsigned long lastWifiCheck = 0;
-unsigned long lastSync = 0;
-unsigned long lastConnectAttempt = 0;
+// WiFi: 10 s of grace after a drop (the radio often comes back by itself), then
+// a new join every 20 s, every minute after 10 min. Reboot after 10 min, 30 min,
+// 1 h, then every 2 h.
+static const uint32_t WIFI_REBOOT_S[] = {600, 1800, 3600, 7200};
+static const SupervisorConfig WIFI_CONFIG = {10000, 20000, 600000, 60000, 600000, WIFI_REBOOT_S, 4};
+static Supervisor wifi(WIFI_CONFIG, boot.wifiReboots);
 
-// ---------- watchdog ----------
-//
-// The RP2040 watchdog maxes out at ~8.38 s (the SDK doubles the count to work
-// around erratum RP2040-E1), and several paths here block for longer than that
-// in total, so the timeout alone cannot cover them. Instead the dog is fed at
-// every point that starts a bounded wait:
-//   - top of loop()
-//   - each iteration of the WiFi connect wait (WiFi.begin() itself would block
-//     for up to 2 x 15 s, so connectWifi() uses beginNoBlock() and waits itself)
-//   - the start of every CN105 connect attempt, via HeatPump's onConnect
-//     callback. That covers hp.connect() calls made from inside hp.sync() as
-//     well as ours; each attempt is one delay(2000) plus a ~1 s read wait.
-//   - before hp.update() and on every pass of /command's confirm loop
-// The longest unfed stretch is then about 5 s (WebServer's HTTP_MAX_POST_WAIT
-// for a slow client body, or its HTTP_MAX_SEND_WAIT on the reply), which is
-// comfortably inside WDT_TIMEOUT_MS.
-#define WDT_TIMEOUT_MS 8000
+// After CRASH_LIMIT crashes in a row (hang or fault, each within 30 min of
+// boot): safe mode for an hour. Only WiFi, HTTP and OTA run, not the CN105 link.
+static const uint8_t CRASH_LIMIT = 3;
+static bool safeMode = false;
 
-static inline void feedWatchdog() { rp2040.wdt_reset(); }
+static uint32_t httpRequests = 0;
+static uint64_t lastHttpMs = 0;
+static uint64_t rebootAt = 0;         // != 0: reboot then, with rebootPlan
+static PlannedReset rebootPlan = PLAN_NONE;
 
 // ---------- diagnostics ----------
 
-// millis() wraps after ~49.7 days; keep a 64-bit uptime so event timestamps
-// stay monotonic across the wrap. Must be called more often than every 49 days,
-// which loop() does.
-static uint64_t uptimeMs() {
-  static uint32_t last = 0, wraps = 0;
-  uint32_t now = millis();
-  if (now < last) wraps++;
-  last = now;
-  return ((uint64_t)wraps << 32) | now;
-}
-
-// Boot counter kept in watchdog scratch registers 0/1. Scratch survives
-// watchdog and soft resets but not a power cycle, so this counts boots since
-// the last power-on. The SDK reserves scratch[4..7] for its own reboot magic.
-#define BOOT_MAGIC 0xC105B007u
-static uint32_t bootCount = 0;
-static const char *resetReason = "unknown";
-
-static void captureBootInfo() {
-  // Read the reason before wdt_begin(): watchdog_enable() rewrites scratch[4],
-  // which getResetReason() consults.
-  switch (rp2040.getResetReason()) {
-    case RP2040::PWRON_RESET:    resetReason = "power_on"; break;
-    case RP2040::RUN_PIN_RESET:  resetReason = "run_pin"; break;
-    case RP2040::SOFT_RESET:     resetReason = "soft"; break;
-    case RP2040::WDT_RESET:      resetReason = "watchdog"; break;
-    case RP2040::DEBUG_RESET:    resetReason = "debug"; break;
-    case RP2040::GLITCH_RESET:   resetReason = "glitch"; break;
-    case RP2040::BROWNOUT_RESET: resetReason = "brownout"; break;
-    default:                     resetReason = "unknown"; break;
-  }
-  if (watchdog_hw->scratch[0] != BOOT_MAGIC) {
-    watchdog_hw->scratch[0] = BOOT_MAGIC;
-    watchdog_hw->scratch[1] = 0;
-  }
-  bootCount = ++watchdog_hw->scratch[1];
-}
-
-static uint32_t cn105ConnectAttempts = 0;  // every hp.connect(), incl. ones from inside hp.sync()
-static uint32_t cn105LinkUps = 0;          // down->up transitions of hp.isConnected()
-static bool lastLinkUp = false;
-
-// /command is refused until the unit has sent at least one SETTINGS packet.
-// Until then HeatPump's tempMode is false and currentSettings is unpopulated,
-// so setTemperature(10) misses TEMP_MAP (16..31) and falls back to TEMP_MAP[0]
-// = 31 degC, and refreshing wantedSettings from currentSettings would copy
-// null pointers.
-static bool gotSettings = false;
+// Milliseconds since boot. From the 64-bit hardware timer: it does not wrap, and
+// it is safe to call from the network interrupt (OTA error callback).
+static uint64_t uptimeMs() { return time_us_64() / 1000; }
 
 // Commands are attributed to settings changes observed while one is in flight.
 static bool inCommand = false;
@@ -147,8 +120,8 @@ struct LastCommand {
 #define EVENT_RING_SIZE 32
 #define EVENT_DETAIL_LEN 192
 
-enum EventKind : uint8_t { EV_BOOT, EV_COMMAND, EV_SETTINGS_CHANGE, EV_LINK_UP, EV_LINK_DOWN };
-static const char *const EVENT_KIND_NAMES[] = {"boot", "command", "settings_change", "link_up", "link_down"};
+enum EventKind : uint8_t { EV_BOOT, EV_COMMAND, EV_SETTINGS_CHANGE, EV_LINK_UP, EV_LINK_DOWN, EV_WIFI, EV_OTA, EV_RESET };
+static const char *const EVENT_KIND_NAMES[] = {"boot", "command", "settings_change", "link_up", "link_down", "wifi", "ota", "reset"};
 
 struct Event {
   uint64_t ts;
@@ -212,40 +185,15 @@ static void onSettingsChanged() {
   havePrevSettings = true;
 }
 
-// Fires on every packet in and out. Used only to learn when the first SETTINGS
-// reply (0x62 / data[0] == 0x02) has arrived; readPacket() calls this before it
-// parses the packet, but nothing reads gotSettings until it has returned.
-static void onPacket(byte *packet, unsigned int length, char *direction) {
-  if (!gotSettings && length > 5 && !strcmp(direction, "packetRecv") &&
-      packet[1] == 0x62 && packet[5] == 0x02) {
-    gotSettings = true;
-  }
-}
-
-static void onCn105Connect() {
-  // Start of every connect attempt: feed the dog before its ~3 s of blocking.
-  feedWatchdog();
-  cn105ConnectAttempts++;
-}
-
 static void trackLink() {
-  bool up = hp.isConnected();
-  if (up == lastLinkUp) return;
-  lastLinkUp = up;
+  static bool last = false;
+  bool up = cnLink.connected();
+  if (up == last) return;
+  last = up;
   char buf[64];
-  snprintf(buf, sizeof(buf), "{\"connect_attempts\":%lu}", (unsigned long)cn105ConnectAttempts);
-  if (up) {
-    cn105LinkUps++;
-    recordEvent(EV_LINK_UP, buf);
-  } else {
-    recordEvent(EV_LINK_DOWN, buf);
-  }
+  snprintf(buf, sizeof(buf), "{\"connect_attempts\":%lu}", (unsigned long)cnLink.attempts());
+  recordEvent(up ? EV_LINK_UP : EV_LINK_DOWN, buf);
 }
-
-// While the CN105 link is down, hp.sync() calls hp.connect() on every pass and
-// each connect() blocks ~6s (two delay(2000) plus two 1s read waits), which
-// starves server.handleClient(). Retry on a slow timer instead.
-#define CN105_RETRY_MS 30000
 
 // Upper bound on how long POST /command waits for the unit to confirm the new
 // settings before echoing them back. On timeout the echo lags by one sync and
@@ -258,40 +206,81 @@ static void trackLink() {
 // because writes block until the 22-byte packet has clocked out at 2400 baud
 // and lastSend is stamped afterwards. 4000 would send the retry and then break
 // before its reply could be read, so this is 5000.
-//
-// Note this is not a hard bound on handler latency: the check happens once per
-// iteration and hp.sync() can itself enter a ~6 s hp.connect() if the link has
-// gone stale, so worst-case latency is nearer 10 s.
 #define CMD_CONFIRM_MS 5000
 
 // ---------- state serialization ----------
 
+// Every reading is null unless it is current. What the unit said last, however
+// long ago, is in "last_known" with its age, so it cannot be mistaken for live.
 void writeStateInto(JsonObject doc) {
   heatpumpSettings s = hp.getSettings();
   heatpumpStatus st = hp.getStatus();
+  bool settings = cnLink.settingsFresh();
 
-  doc["power"]       = s.power;              // "ON" / "OFF"
-  doc["mode"]        = s.mode;               // "HEAT" / "COOL" / "FAN" / "DRY" / "AUTO"
-  doc["temperature"] = s.temperature;        // target setpoint, celsius
-  doc["fan"]         = s.fan;                // "AUTO" / "QUIET" / "1".."4"
-  doc["vane"]        = s.vane;               // "AUTO" / "1".."5" / "SWING"
-  doc["widevane"]    = s.wideVane;           // "<<" / "<" / "|" / ">" / ">>" / "<>" / "SWING"
-  doc["room_temp"]   = st.roomTemperature;   // sensed temp from the unit's thermistor
-  doc["operating"]   = st.operating;         // true if actively heating/cooling
-  doc["connected"]   = hp.isConnected();
+  if (settings) {
+    doc["power"]       = s.power;        // "ON" / "OFF"
+    doc["mode"]        = s.mode;         // "HEAT" / "COOL" / "FAN" / "DRY" / "AUTO"
+    doc["temperature"] = s.temperature;  // target setpoint, celsius
+    doc["fan"]         = s.fan;          // "AUTO" / "QUIET" / "1".."4"
+    doc["vane"]        = s.vane;         // "AUTO" / "1".."5" / "SWING"
+    doc["widevane"]    = s.wideVane;     // "<<" / "<" / "|" / ">" / ">>" / "<>" / "SWING"
+  } else {
+    for (const char *k : {"power", "mode", "temperature", "fan", "vane", "widevane"}) doc[k] = nullptr;
+  }
+  if (cnLink.roomTempFresh()) doc["room_temp"] = st.roomTemperature;  // the unit's thermistor
+  else doc["room_temp"] = nullptr;
+  if (cnLink.operatingFresh()) doc["operating"] = st.operating;       // actively heating/cooling
+  else doc["operating"] = nullptr;
+  doc["connected"] = cnLink.connected();
+
+  int64_t age = cnLink.readingAge();
+  if (age >= 0) doc["reading_age_s"] = age / 1000;  // since any valid reading
+  else doc["reading_age_s"] = nullptr;              // none since boot
+  if (!settings && cnLink.settingsAt()) {
+    JsonObject lk = doc["last_known"].to<JsonObject>();
+    lk["power"]       = s.power;
+    lk["mode"]        = s.mode;
+    lk["temperature"] = s.temperature;
+    if (cnLink.roomTempAt()) lk["room_temp"] = st.roomTemperature;
+    lk["age_s"]       = cnLink.age(cnLink.settingsAt()) / 1000;
+  }
 }
 
 void writeDiagInto(JsonObject doc) {
-  doc["uptime_s"]              = uptimeMs() / 1000;
-  doc["reset_reason"]          = resetReason;
-  doc["boot_count"]            = bootCount;
-  doc["wifi_rssi"]             = WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0;
-  doc["cn105_connect_attempts"] = cn105ConnectAttempts;
-  doc["cn105_link_ups"]        = cn105LinkUps;
-  // Link-ups after the first one are reconnects.
-  doc["cn105_reconnects"]      = cn105LinkUps > 0 ? cn105LinkUps - 1 : 0;
-  doc["settings_received"]     = gotSettings;
-  doc["free_heap"]             = rp2040.getFreeHeap();
+  uint64_t now = uptimeMs();
+  doc["fw_version"]   = FW_VERSION;
+  doc["uptime_s"]     = now / 1000;
+  doc["reset_reason"] = boot.resetReason;
+  doc["boot_count"]   = boot.boots;
+  doc["crashes"]      = boot.crashes;
+  doc["safe_mode"]    = safeMode;
+  doc["free_heap"]    = rp2040.getFreeHeap();
+
+  JsonObject l = doc["link"].to<JsonObject>();
+  l["state"] = safeMode ? "off" : cnLink.connected() ? "up" : cnLink.sup.ups() ? "down" : "never_up";
+  l["since_s"]          = (now - cnLink.sup.since()) / 1000;  // in this state (up/down)
+  l["connect_attempts"] = cnLink.attempts();
+  l["link_ups"]         = cnLink.sup.ups();
+  l["reconnects"]       = cnLink.sup.ups() ? cnLink.sup.ups() - 1 : 0;
+  l["recovery_reboots"] = boot.linkReboots;                  // in a row
+  l["reboot_after_s"]   = cnLink.sup.rebootAfterMs() / 1000;   // down this long = next reboot
+  l["frames_ok"]        = cnLink.port.filter().framesOk();
+  l["frames_bad"]       = cnLink.port.filter().framesBad();
+  l["bytes_received"]   = cnLink.port.bytes();
+
+  JsonObject w = doc["wifi"].to<JsonObject>();
+  w["rssi"]             = WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0;
+  w["since_s"]          = (now - wifi.since()) / 1000;
+  w["rejoins"]          = wifi.retries();
+  w["recovery_reboots"] = boot.wifiReboots;
+
+  JsonObject f = doc["firmware"].to<JsonObject>();
+  f["confirmed"]        = BootGuard::confirmed();       // proved itself, saved as fallback
+  f["trial_boot"]       = BootGuard::trialBoot();       // 0 = not on trial
+  f["fallback"]         = BootGuard::fallbackVersion();  // what a failed update goes back to
+  f["rolled_back_from"] = BootGuard::rolledBackFrom();
+  f["filesystem_ok"]    = BootGuard::filesystemOk();
+
   if (haveLastCommand) {
     JsonObject lc = doc["last_command"].to<JsonObject>();
     lc["ts_uptime"] = lastCommand.ts / 1000.0;
@@ -303,29 +292,15 @@ void writeDiagInto(JsonObject doc) {
   }
 }
 
-// Open the CN105 link. Always go through here, never hp.connect() directly.
-//
-// SerialPIO::begin() is NOT idempotent. Unlike SerialUART::begin(), which opens
-// with "if (_running) { end(); }", it has no such guard and never calls end():
-// every call claims two fresh state machines through pio_claim_unused_sm() and
-// abandons the previous pair, because pio_sm_unclaim() appears only in end().
-// HeatPump::connect() calls begin() unconditionally, so each reconnect would
-// leak 2 of the 7 state machines available to us (the CYW43 WiFi driver holds
-// one of the 8), and the abandoned RX machine stays enabled with its FIFO
-// interrupt armed while _pioSP[] no longer routes it to a handler.
-//
-// retry=false matters too: on failure HeatPump::connect() flips its bitrate
-// member between 2400 and 9600 and recurses, which is both a second unpaired
-// begin() and a port left at the wrong baud for the following attempt.
-static bool cn105Connect() {
-  cn105.end();
-  delay(20);
-  return hp.connect(&cn105, false);
-}
-
 // ---------- HTTP handlers ----------
 
+static void countRequest() {
+  httpRequests++;
+  lastHttpMs = uptimeMs();
+}
+
 void handleStatus() {
+  countRequest();
   JsonDocument doc;
   writeStateInto(doc.to<JsonObject>());
   // Diagnostics are nested so they never collide with the state fields
@@ -337,6 +312,7 @@ void handleStatus() {
 }
 
 void handleEvents() {
+  countRequest();
   JsonDocument doc;
   doc["uptime_s"] = uptimeMs() / 1000;
   doc["total"]    = eventSeq;  // > size of "events" means older ones were dropped
@@ -419,7 +395,7 @@ static void sendError(int code, const String &msg) {
 }
 
 void handleCommand() {
-  feedWatchdog();
+  countRequest();
   if (!server.hasArg("plain")) {
     sendError(400, "missing body");
     return;
@@ -477,14 +453,12 @@ void handleCommand() {
     return;
   }
 
-  if (!hp.isConnected()) {
-    sendError(503, "CN105 link not connected");
-    return;
-  }
-
-  if (!gotSettings) {
+  // Also covers the seconds before the first settings packet. Until then the
+  // library would send setTemperature(10) as 31 degC, and copying its settings
+  // below would copy null pointers.
+  if (!cnLink.connected()) {
     server.sendHeader("Retry-After", "5");
-    sendError(503, "waiting for first settings packet from unit");
+    sendError(503, "heat pump not answering, or its settings not read yet");
     return;
   }
 
@@ -510,9 +484,8 @@ void handleCommand() {
   // consumes exactly one packet and never drains, so a stale info response left
   // in the queue would be eaten by update() below, which would then miss its own
   // ack and push confirmation a full round trip past the budget.
-  while (cn105.available()) cn105.read();
+  while (cnLink.port.available()) cnLink.port.read();
 
-  feedWatchdog();
   hp.update();
 
   // Echo the state the unit reports, not the state from before the command.
@@ -526,13 +499,13 @@ void handleCommand() {
   JsonDocument out;
   unsigned long t0 = millis();
   for (;;) {
-    feedWatchdog();
     // Ask for SETTINGS specifically. The default packet type makes
     // createInfoPacket() rotate infoMode through six request types (settings,
     // room temp, timers, status, ...), so a plain sync() has roughly a 1-in-6
     // chance of returning the settings packet this echo needs. Passing an
     // explicit type also leaves loop()'s own rotation undisturbed.
-    hp.sync(hp.RQST_PKT_SETTINGS);
+    if (!cnLink.pumpSettings()) break;
+    out.clear();
     writeStateInto(out.to<JsonObject>());
     bool confirmed = true;
     for (JsonPair kv : req) {
@@ -542,6 +515,8 @@ void handleCommand() {
     delay(25);
   }
   inCommand = false;
+  out.clear();
+  writeStateInto(out.to<JsonObject>());
   recordCommand(200);
   String body;
   serializeJson(out, body);
@@ -549,6 +524,7 @@ void handleCommand() {
 }
 
 void handleInfo() {
+  countRequest();
   JsonDocument doc;
   doc["device_id"]    = DEVICE_ID;
   doc["friendly"]     = FRIENDLY_NAME;
@@ -556,7 +532,7 @@ void handleInfo() {
   doc["model"]        = MODEL;
   doc["mdns"]         = String(MDNS_HOSTNAME) + ".local";
   doc["ip"]           = WiFi.localIP().toString();
-  doc["connected"]    = hp.isConnected();
+  doc["connected"]    = cnLink.connected();
   writeDiagInto(doc.as<JsonObject>());
   String out;
   serializeJson(doc, out);
@@ -567,108 +543,145 @@ void handleNotFound() {
   server.send(404, "application/json", "{\"error\":\"not found\"}");
 }
 
-// POST /reset reboots the Pico via the hardware watchdog. The 200 ack goes
-// out first; the short delay lets WebServer close the client socket
-// cleanly before watchdog_reboot() takes the board down. The reboot
-// shows up in /info as reset_reason="watchdog" afterwards, which lets
-// clients confirm a requested reset actually fired. Available on the LAN
-// like the rest of the API; no auth, so protect at the network layer if
-// needed.
+// POST /reset reboots the Pico; the heat pump is not touched. HTTP digest auth
+// with OTA_PASSWORD, so the password itself does not cross the network:
+//   curl --digest -u admin:PASSWORD -X POST http://10.20.30.100/reset
 void handleReset() {
+  countRequest();
+  if (!server.authenticate("admin", OTA_PASSWORD)) {
+    server.requestAuthentication(DIGEST_AUTH, "minisplit", "{\"error\":\"password required\"}");
+    return;
+  }
+  recordEvent(EV_RESET, "{}", server.client().remoteIP().toString().c_str());
   server.send(200, "application/json", "{\"status\":\"rebooting\"}");
-  Serial.println("api reset requested, rebooting via watchdog");
-  delay(100);
-  watchdog_reboot(0, 0, 0);
-  // unreachable
+  rebootPlan = PLAN_REQUESTED;
+  rebootAt = uptimeMs() + 500;
+}
+
+// ---------- WiFi ----------
+
+// WiFi.status() only says "has an IP address", which stays true after the access
+// point is gone. The radio's own state tells whether we are associated.
+static bool wifiAssociated() {
+  return WiFi.status() == WL_CONNECTED &&
+         cyw43_wifi_link_status(&cyw43_state, CYW43_ITF_STA) == CYW43_LINK_JOIN;
+}
+
+// "Associated" can still be a dead connection. With nobody talking to us for
+// 5 minutes, ping the router; 3 misses in a row count as WiFi down until a ping
+// or an HTTP request gets through. Ignored if the router never answers pings.
+static bool gatewayLost = false;
+static void checkGateway() {
+  static uint64_t lastPing = 0;
+  static uint8_t misses = 0;
+  static bool everAnswered = false;
+  static uint8_t learning = 5;  // pings spent on finding out whether it answers
+  uint64_t now = uptimeMs();
+  if (now - lastHttpMs < 300000) {
+    gatewayLost = false;
+    misses = 0;
+    if (everAnswered || !learning) return;
+  }
+  if (now - lastPing < 60000) return;
+  lastPing = now;
+  if (!everAnswered && !learning) return;
+  if (learning) learning--;
+  if (WiFi.ping(WiFi.gatewayIP()) >= 0) {
+    everAnswered = true;
+    gatewayLost = false;
+    misses = 0;
+  } else if (everAnswered && now - lastHttpMs >= 300000 && ++misses >= 3) {
+    if (!gatewayLost) recordEvent(EV_WIFI, "{\"router\":\"not answering\"}");
+    gatewayLost = true;
+  }
+}
+
+// Blocks up to WIFI_TIMEOUT_MS while joining, despite the library's name.
+static const uint32_t WIFI_TIMEOUT_MS = 6000;
+static void joinWifi() {
+  WiFi.mode(WIFI_STA);
+  WiFi.setHostname(MDNS_HOSTNAME);
+  WiFi.setTimeout(WIFI_TIMEOUT_MS);
+  boot.save(PLAN_WIFI);  // the driver can wait forever: not a crash of ours
+  WiFi.beginNoBlock(WIFI_SSID, WIFI_PASSWORD);
+  boot.save();
+  Watchdog::kick();
+}
+
+static void serviceWifi() {
+  bool associated = wifiAssociated();
+  if (associated) checkGateway();
+  bool was = wifi.up();
+  Supervisor::Action a = wifi.poll(uptimeMs(), associated && !gatewayLost, !BootGuard::onTrial());
+  if (was != wifi.up()) {
+    recordEvent(EV_WIFI, wifi.up() ? "{\"wifi\":\"up\"}" : "{\"wifi\":\"down\"}");
+    Serial.printf("WiFi %s: %s\n", wifi.up() ? "up" : "down", WiFi.localIP().toString().c_str());
+  }
+  if (a == Supervisor::REBOOT) boot.reboot(PLAN_WIFI);
+  if (a == Supervisor::RETRY) joinWifi();
+}
+
+// ---------- OTA ----------
+
+// `pio run -e ota -t upload`. The upload goes to the filesystem and is checked
+// (size, MD5) before anything is replaced; the copy over the running firmware
+// happens on the next boot and resumes after a power failure. BootGuard then
+// decides whether the new firmware stays.
+static void startOta() {
+  ArduinoOTA.setHostname(MDNS_HOSTNAME);
+  ArduinoOTA.setPassword(OTA_PASSWORD);
+  ArduinoOTA.onStart([]() {
+    boot.save(PLAN_OTA_FAILED);  // if the sender vanishes, the watchdog gets us out
+    recordEvent(EV_OTA, "{\"ota\":\"start\"}");
+    Serial.println("ota: start");
+  });
+  ArduinoOTA.onProgress([](unsigned int, unsigned int) { Watchdog::kick(); });
+  ArduinoOTA.onEnd([]() {
+    boot.crashes = 0;
+    boot.save(PLAN_OTA);
+    Serial.println("ota: done, rebooting");
+  });
+  ArduinoOTA.onError([](ota_error_t error) {
+    char buf[32];
+    snprintf(buf, sizeof(buf), "{\"ota_error\":%u}", (unsigned)error);
+    recordEvent(EV_OTA, buf);
+    if (error == OTA_AUTH_ERROR) return;
+    // The updater does not clean up after itself (a failed checksum blocks every
+    // later upload), so start afresh.
+    rebootPlan = PLAN_OTA_FAILED;
+    rebootAt = uptimeMs() + 2000;
+  });
+  ArduinoOTA.begin(false);  // mDNS is ours, started once in setup()
+  MDNS.enableArduino(2040, true);
 }
 
 // ---------- lifecycle ----------
 
-void connectWifi() {
-  WiFi.mode(WIFI_STA);
-  WiFi.setHostname(MDNS_HOSTNAME);
-  // beginNoBlock, not begin(): begin() waits up to 2 x 15 s internally with no
-  // way to feed the watchdog. Same 30 s budget, fed every 250 ms.
-  WiFi.beginNoBlock(WIFI_SSID, WIFI_PASSWORD);
-  Serial.print("WiFi connecting");
-  unsigned long start = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - start < 30000) {
-    feedWatchdog();
-    delay(250);
-    Serial.print('.');
-  }
-  Serial.println();
-  if (WiFi.status() == WL_CONNECTED) {
-    Serial.printf("WiFi up: %s\n", WiFi.localIP().toString().c_str());
-  } else {
-    Serial.println("WiFi connect timeout, will retry");
-  }
-}
-
-void startMdns() {
-  if (MDNS.begin(MDNS_HOSTNAME)) {
-    MDNS.addService("http", "tcp", HTTP_PORT);
-    Serial.printf("mDNS: %s.local -> %s\n",
-                  MDNS_HOSTNAME, WiFi.localIP().toString().c_str());
-  } else {
-    Serial.println("mDNS begin failed");
-  }
-}
-
-// Arduino OTA — after the first physical flash, subsequent firmware updates
-// go over WiFi. espota.py (bundled with arduino-pico) uploads to port 2040
-// with OTA_PASSWORD as the MD5 challenge. Hostname matches MDNS_HOSTNAME so
-// `pio run -t upload --upload-port <host>.local` resolves without a static
-// IP. OTA start/end are watchdog-fed; progress ticks are too, in case a
-// slow LAN link stretches the transfer past WDT_TIMEOUT_MS.
-void startOta() {
-  ArduinoOTA.setHostname(MDNS_HOSTNAME);
-  ArduinoOTA.setPassword(OTA_PASSWORD);
-  ArduinoOTA.onStart([]() {
-    feedWatchdog();
-    recordEvent(EV_BOOT, "{\"ota\":\"start\"}");
-    Serial.println("ota: start");
-  });
-  ArduinoOTA.onEnd([]() {
-    feedWatchdog();
-    recordEvent(EV_BOOT, "{\"ota\":\"end\"}");
-    Serial.println("\nota: end");
-  });
-  ArduinoOTA.onProgress([](unsigned int cur, unsigned int total) {
-    feedWatchdog();
-  });
-  ArduinoOTA.onError([](ota_error_t error) {
-    char buf[64];
-    snprintf(buf, sizeof(buf), "{\"ota_error\":%u}", (unsigned)error);
-    recordEvent(EV_BOOT, buf);
-    Serial.printf("ota: error %u\n", (unsigned)error);
-  });
-  ArduinoOTA.begin();
-  Serial.printf("OTA ready: %s.local\n", MDNS_HOSTNAME);
-}
-
 void setup() {
+  boot.load();
+  Watchdog::begin();
   Serial.begin(115200);
   delay(500);
-  captureBootInfo();
-  rp2040.wdt_begin(WDT_TIMEOUT_MS);
-  Serial.println("\npico-mitsubishi-cn105 boot (HTTP mode)");
-  Serial.printf("reset reason: %s, boot %lu since power-on\n",
-                resetReason, (unsigned long)bootCount);
-  {
-    char buf[64];
-    snprintf(buf, sizeof(buf), "{\"reset_reason\":\"%s\",\"boot_count\":%lu}",
-             resetReason, (unsigned long)bootCount);
-    recordEvent(EV_BOOT, buf);
-  }
+  safeMode = boot.crashes >= CRASH_LIMIT;
+  // The guard comes first: it must work even if everything after it is broken.
+  // Still crashing in safe mode means the filesystem may be the cause: skip it.
+  if (boot.crashes < CRASH_LIMIT + 3) BootGuard::begin(boot);
 
-  hp.setOnConnectCallback(onCn105Connect);
-  hp.setSettingsChangedCallback(onSettingsChanged);
-  hp.setPacketCallback(onPacket);
+  Serial.printf("\npico-mitsubishi-cn105 %s\nreset reason: %s, boot %lu since power-on%s\n", FW_VERSION,
+                boot.resetReason, (unsigned long)boot.boots, safeMode ? ", SAFE MODE" : "");
+  char buf[EVENT_DETAIL_LEN];
+  snprintf(buf, sizeof(buf), "{\"reset_reason\":\"%s\",\"boot_count\":%lu,\"fw_version\":\"%s\",\"safe_mode\":%s}",
+           boot.resetReason, (unsigned long)boot.boots, FW_VERSION, safeMode ? "true" : "false");
+  recordEvent(EV_BOOT, buf);
 
-  connectWifi();
-  startMdns();
+  cnLink.begin(onSettingsChanged);
 
+  // First join here: the servers below need the network stack it starts. They
+  // listen on any address, so they also work if WiFi only comes up later.
+  serviceWifi();
+  for (uint32_t t0 = millis(); !wifiAssociated() && millis() - t0 < 10000;) delay(100);
+
+  if (MDNS.begin(MDNS_HOSTNAME)) MDNS.addService("http", "tcp", HTTP_PORT);
   server.on("/status",  HTTP_GET,  handleStatus);
   server.on("/command", HTTP_POST, handleCommand);
   server.on("/info",    HTTP_GET,  handleInfo);
@@ -676,41 +689,39 @@ void setup() {
   server.on("/reset",   HTTP_POST, handleReset);
   server.onNotFound(handleNotFound);
   server.begin();
-  Serial.printf("HTTP server up on port %d\n", HTTP_PORT);
-
   startOta();
-
-  // Seed the retry clock from this attempt, not from boot, so a failure here
-  // retries CN105_RETRY_MS later rather than at millis()==CN105_RETRY_MS.
-  lastConnectAttempt = millis();
-  cn105Connect();
-  trackLink();
 }
 
 void loop() {
-  feedWatchdog();
-  uptimeMs();  // keep the wrap counter current
+  Watchdog::kick();
   server.handleClient();
   MDNS.update();
   ArduinoOTA.handle();
+  uint64_t now = uptimeMs();  // only now: a request just served must not lie in the future
+  if (rebootAt && now >= rebootAt) boot.reboot(rebootPlan);
+  // CozyHem asks every 30 s. Nobody for 6 h: maybe it is us, and a reboot is free.
+  if (now - lastHttpMs >= 6 * 3600000ULL) boot.reboot(PLAN_SILENCE);
 
-  if (hp.isConnected()) {
-    if (millis() - lastSync >= SYNC_INTERVAL_MS) {
-      lastSync = millis();
-      hp.sync();
+  serviceWifi();
+  BootGuard::poll(boot, now, wifi.up(), httpRequests);
+
+  if (safeMode) {
+    if (now >= 3600000) {
+      boot.crashes = CRASH_LIMIT - 1;  // one more crash and we are back here
+      boot.reboot(PLAN_SAFE_EXIT);
     }
-  } else if (millis() - lastConnectAttempt >= CN105_RETRY_MS) {
-    lastConnectAttempt = millis();
-    cn105Connect();
+    return;
+  }
+  if (boot.crashes && now >= 1800000) { boot.crashes = 0; boot.save(); }
+
+  // No reboot for the link while a new firmware is on trial: that has its own clock.
+  if (cnLink.service(!BootGuard::onTrial()) == Supervisor::REBOOT) boot.reboot(PLAN_LINK);
+  // A recovered link clears its counter; keep the copy that survives a reset current.
+  static uint8_t savedLink = boot.linkReboots, savedWifi = boot.wifiReboots;
+  if (savedLink != boot.linkReboots || savedWifi != boot.wifiReboots) {
+    savedLink = boot.linkReboots;
+    savedWifi = boot.wifiReboots;
+    boot.save();
   }
   trackLink();
-
-  if (millis() - lastWifiCheck > WIFI_RETRY_MS) {
-    lastWifiCheck = millis();
-    if (WiFi.status() != WL_CONNECTED) {
-      Serial.println("WiFi dropped, reconnecting");
-      connectWifi();
-      startMdns();
-    }
-  }
 }

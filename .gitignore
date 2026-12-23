@@ -18,3 +18,7 @@ server/.venv/
 server/build/
 server/dist/
 server/*.egg-info/
+
+test/emu/node_modules/
+test/emu/bootrom.ts
+test/emu/package-lock.json
